@@ -42,6 +42,8 @@ the password into the built-in pane instead.
 | `timed_out` | tell the user; retry only if they ask |
 | `no_credential` | the user said on their phone they have no login for that site; stop the task's web part and tell them. (For a site not yet saved, the phone prompts them to supply the login as part of the approval.) |
 | `out_of_date` | the saved password was rejected; ask the user to tap Refresh for that site in the app |
+| `needs_more` with detail `cookie_banner` or `overlay` | a banner or overlay covers the login form. Dismiss it yourself (for a cookie banner, the privacy-preserving choice such as "Reject all"), then call again |
+| `needs_more` with detail `no_login_form` | the tab shows no login form and the site has no saved login, so AuthBridge can't tell you're signed in. Look at the tab: open the site's login page (or its "Log in" link) and call again |
 | `needs_more` | detail says why (`captcha`, `passkey`, `email_code_not_found`, `unsupported_form`): the user must finish it themselves (Screen Sharing to the Mac), then retry |
 | `needs_more` with detail `email_code_ambiguous` | several recent emails looked like this site's code, so the Mac refused to guess; the phone was asked for the code and the user didn't answer. Tell them and retry only if they ask |
 | `needs_more` with detail `sms_or_app_code` | the phone asked the user for an SMS/app code and they cancelled or didn't answer in time; tell them and retry only if they ask |

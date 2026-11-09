@@ -41,7 +41,9 @@ export function buildServer(call = daemonCall) {
       'task is a short description of what you are doing (shown on the phone). ' +
       'The result is a status: signed_in, already_signed_in, needs_more (with a detail such as captcha, passkey, email_code_not_found), ' +
       'out_of_date, no_credential, denied, timed_out, domain_mismatch, extension_unavailable, not_paired, or failed. ' +
-      'After signed_in or already_signed_in, continue your task in the tab.',
+      'After signed_in or already_signed_in, continue your task in the tab. ' +
+      'needs_more cookie_banner / overlay: the login form is covered; dismiss the banner (choose the privacy-preserving option) and call again. ' +
+      'needs_more no_login_form: the tab shows no login form and the site has no saved login; look at the tab, open the site\'s login page and call again.',
     inputSchema: {
       domain: z.string().describe('Site domain, e.g. example.com'),
       tab_id: z.number().int().describe('Chrome tab id from the Claude in Chrome tools'),

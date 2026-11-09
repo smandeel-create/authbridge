@@ -222,7 +222,24 @@ function abPage(op, args) {
     const hit = document.elementFromPoint((box.l + box.r) / 2, (box.t + box.b) / 2);
     if (!hit) return false;
     if (hit === el || el.contains(hit)) return true;
-    try { return Array.from(el.labels || []).some((l) => l === hit || l.contains(hit)); } catch { return false; }
+    try { if (Array.from(el.labels || []).some((l) => l === hit || l.contains(hit))) return true; } catch { /* ignore */ }
+    realField.cover = hit;
+    return false;
+  }
+  // A login field that passes every check except the hit test: something (usually a cookie-consent
+  // overlay, e.g. SpareRoom's OneTrust filter) sits on top of it. Returns {cookie_banner} or null.
+  const CONSENT_SEL = '#onetrust-consent-sdk, #onetrust-banner-sdk, #CybotCookiebotDialog, #didomi-host, #qc-cmp2-container, ' +
+    '.fc-consent-root, #usercentrics-root, #truste-consent-track, #sp_message_container, .cc-window, ' +
+    '[id*="cookie" i], [class*="cookie" i], [id*="consent" i], [class*="consent" i]';
+  function coveredLoginField() {
+    for (const i of document.querySelectorAll('input')) {
+      const t = (i.type || '').toLowerCase();
+      if (t !== 'password' && !(['text', 'email', ''].includes(t) && /user|email|login|ident|account/.test(txt(i)))) continue;
+      realField.cover = null;
+      if (realField(i) || !realField.cover) continue;
+      return { cookie_banner: !!realField.cover.closest(CONSENT_SEL) };
+    }
+    return null;
   }
   const inputs = () => Array.from(document.querySelectorAll('input')).filter(realField);
   const txt = (el) => [el.name, el.id, el.getAttribute('autocomplete'), el.getAttribute('aria-label'), el.placeholder].filter(Boolean).join(' ').toLowerCase();
@@ -357,7 +374,9 @@ function abPage(op, args) {
       }
     }
     const continue_button = !pw && !has_otp && !has_username_only && !!continueButton();
-    return { url: location.href, has_password: !!pw, has_username_only, has_otp, captcha, passkey_prompt, continue_button };
+    const covered = !pw && !has_otp && !has_username_only && !continue_button ? coveredLoginField() : null;
+    return { url: location.href, has_password: !!pw, has_username_only, has_otp, captcha, passkey_prompt, continue_button,
+      covered_form: !!covered, cookie_banner: !!(covered && covered.cookie_banner) };
   }
 
   if (op === 'press_continue') {

@@ -205,6 +205,29 @@ test('not_paired, and not_paired again after enrolling', async () => {
   } finally { await d.stop(); }
 });
 
+test('no login form: covered form -> needs_more cookie_banner/overlay; unknown site -> needs_more no_login_form; saved site -> already_signed_in', async () => {
+  const d = await startDaemon();
+  try {
+    const phone = await pairedPhone(d);
+    let probe = {};
+    const ext = await mockExtension(d.daemon.sockFile, {
+      tab_info: async () => ({ url: 'https://www.example.com/login' }),
+      probe: async () => ({ url: 'https://www.example.com/login', has_password: false, has_username_only: false, has_otp: false, captcha: false, continue_button: false, ...probe }),
+    });
+    const ask = () => rpc(d.daemon.sockFile, { op: 'request_login', domain: 'example.com', tab_id: 1, task: 't' });
+    probe = { covered_form: true, cookie_banner: true };
+    assert.deepEqual(await ask(), { id: 1, status: 'needs_more', detail: 'cookie_banner' });
+    probe = { covered_form: true, cookie_banner: false };
+    assert.deepEqual(await ask(), { id: 1, status: 'needs_more', detail: 'overlay' });
+    probe = {};
+    assert.deepEqual(await ask(), { id: 1, status: 'needs_more', detail: 'no_login_form' });
+    await phone.enroll({ domain: 'example.com', username: 'u', password: 'p' });
+    assert.deepEqual(await ask(), { id: 1, status: 'already_signed_in' });
+    assert.deepEqual(await phone.pending(), []); // never asked the phone
+    ext.close();
+  } finally { await d.stop(); }
+});
+
 test('per-domain lock: same-domain requests share one approval; different domains do not block', async () => {
   const d = await startDaemon();
   try {

@@ -284,8 +284,14 @@ export async function createDaemon(opts = {}) {
     if (!urlOk(p.url, domain).ok) return { status: 'domain_mismatch' };
     // A remembered-account screen (fields-free, one "Log in" button) is a login page too.
     const continueOnly = !hasLoginForm(p) && !!p.continue_button;
-    log.info('start_probe', { pw: !!p.has_password, user: !!p.has_username_only, otp: !!p.has_otp, cont: p.continue_button === undefined ? 'missing' : !!p.continue_button });
-    if (!hasLoginForm(p) && !continueOnly) return { status: 'already_signed_in' };
+    log.info('start_probe', { pw: !!p.has_password, user: !!p.has_username_only, otp: !!p.has_otp, cont: p.continue_button === undefined ? 'missing' : !!p.continue_button, covered: !!p.covered_form, cookie: !!p.cookie_banner });
+    if (!hasLoginForm(p) && !continueOnly) {
+      // A login form hidden under an overlay (cookie banner) is not "signed in": the caller must clear it.
+      if (p.covered_form) return { status: 'needs_more', detail: p.cookie_banner ? 'cookie_banner' : 'overlay' };
+      // No form and no saved login for this site: nothing proves the user is signed in.
+      if (!store.byDomain(domain)) return { status: 'needs_more', detail: 'no_login_form' };
+      return { status: 'already_signed_in' };
+    }
     if (!pairing.device) return { status: 'not_paired' };
 
     const timeoutMs = Math.max(100, Math.round((Number(timeout_s) || 300) * 1000));

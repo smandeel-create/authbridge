@@ -116,7 +116,7 @@ MCP ops:
 - `status` → `{paired, domains:[...], extension_connected}`
 
 Statuses: `signed_in`, `already_signed_in`, `failed`, `needs_more` (detail: `email_code_not_found`,
-`email_code_ambiguous`, `sms_or_app_code`, `passkey`, `captcha`, `unsupported_form`, `unknown`), `out_of_date`,
+`email_code_ambiguous`, `sms_or_app_code`, `passkey`, `captcha`, `unsupported_form`, `cookie_banner`, `overlay`, `no_login_form`, `unknown`), `out_of_date`,
 `no_credential`, `denied`, `timed_out`, `domain_mismatch`, `extension_unavailable`, `not_paired`.
 
 Extension (via host/nmh.mjs): host sends `{op:"extension_hello"}` first. Then the daemon sends
@@ -137,7 +137,9 @@ commands `{cmd_id, cmd, ...}` and the extension answers `{cmd_id, ok, result|err
 ## Login algorithm (daemon)
 
 1. Normalise domain; `tab_info` → host must match (rule 3) → else `domain_mismatch`.
-2. `probe`: no password/username/otp field → `already_signed_in`.
+2. `probe`: no password/username/otp field (and no lone continue button) → if a login field exists but something
+   covers it (`covered_form`; `cookie_banner` when the cover is inside a consent-manager element) → `needs_more cookie_banner`
+   / `needs_more overlay`; else if the domain has no saved record → `needs_more no_login_form`; else `already_signed_in`.
 3. Not paired → `not_paired`. (No record is not an error: see step 5.)
 4. Per-domain lock. A second request for the same domain waits for the first; if the first ended
    `signed_in`, `reload` this tab, `probe`, and return `already_signed_in` if no login form remains.
