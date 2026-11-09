@@ -189,17 +189,18 @@ function abPage(op, args) {
     return box.r - box.l >= 0 && box.b - box.t >= 0 ? box : null;
   }
   function realField(el) {
-    if (!el || !el.isConnected) return false;
-    if (el.closest('[aria-hidden="true"]') || el.tabIndex < 0) return false;
+    const no = (why) => { realField.why = why; return false; };
+    if (!el || !el.isConnected) return no('gone');
+    if (el.closest('[aria-hidden="true"]') || el.tabIndex < 0) return no('aria_hidden');
     for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
       const cs = getComputedStyle(n);
-      if (cs.display === 'none' || cs.opacity === '0' || (n === el && cs.visibility === 'hidden')) return false;
+      if (cs.display === 'none' || cs.opacity === '0' || (n === el && cs.visibility === 'hidden')) return no('hidden_style');
     }
     try { el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch { /* ignore */ }
     const r = el.getBoundingClientRect();
-    if (r.width <= MIN || r.height <= MIN) return false;
+    if (r.width <= MIN || r.height <= MIN) return no('size');
     let box = clipBox(el, r);
-    if (!box) return false;
+    if (!box) return no('clip');
     for (let n = el.parentElement; n; n = n.parentElement) {
       const cs = getComputedStyle(n);
       if (n !== document.body && n !== document.documentElement && (/(hidden|clip)/.test(cs.overflowX) || /(hidden|clip)/.test(cs.overflowY))) {
@@ -211,20 +212,20 @@ function abPage(op, args) {
       // its login button in zero-size, overflow-visible divs).
       if ((cs.clip && cs.clip !== 'auto') || (cs.clipPath && cs.clipPath !== 'none')) {
         const cb = clipBox(n, n.getBoundingClientRect());
-        if (!cb) return false;
+        if (!cb) return no('ancestor_clip');
         box = { l: Math.max(box.l, cb.l), t: Math.max(box.t, cb.t), r: Math.min(box.r, cb.r), b: Math.min(box.b, cb.b) };
       }
     }
     // intersect with the viewport
     box = { l: Math.max(box.l, 0), t: Math.max(box.t, 0), r: Math.min(box.r, window.innerWidth), b: Math.min(box.b, window.innerHeight) };
-    if (box.r - box.l <= MIN || box.b - box.t <= MIN) return false;
+    if (box.r - box.l <= MIN || box.b - box.t <= MIN) return no('outside_viewport');
     // topmost element at the visible centre must be the field (or its label / a descendant)
     const hit = document.elementFromPoint((box.l + box.r) / 2, (box.t + box.b) / 2);
-    if (!hit) return false;
+    if (!hit) return no('no_hit');
     if (hit === el || el.contains(hit)) return true;
     try { if (Array.from(el.labels || []).some((l) => l === hit || l.contains(hit))) return true; } catch { /* ignore */ }
     realField.cover = hit;
-    return false;
+    return no('covered');
   }
   // A login field that passes every check except the hit test: something (usually a cookie-consent
   // overlay, e.g. SpareRoom's OneTrust filter) sits on top of it. Returns {cookie_banner} or null.
@@ -375,8 +376,22 @@ function abPage(op, args) {
     }
     const continue_button = !pw && !has_otp && !has_username_only && !!continueButton();
     const covered = !pw && !has_otp && !has_username_only && !continue_button ? coveredLoginField() : null;
+    // Why no form was seen (logged by the daemon, never shown to the caller): per login-looking field, the check it failed.
+    let diag;
+    if (!pw && !has_otp && !has_username_only && !continue_button && !covered) {
+      const why = [];
+      for (const i of document.querySelectorAll('input')) {
+        const t = (i.type || '').toLowerCase();
+        if (t !== 'password' && !(['text', 'email', ''].includes(t) && /user|email|login|ident|account/.test(txt(i)))) continue;
+        realField.why = 'ok';
+        realField(i);
+        why.push(t + ':' + realField.why);
+        if (why.length >= 6) break;
+      }
+      diag = { vis: document.visibilityState, vw: window.innerWidth, vh: window.innerHeight, fields: why.join(',') };
+    }
     return { url: location.href, has_password: !!pw, has_username_only, has_otp, captcha, passkey_prompt, continue_button,
-      covered_form: !!covered, cookie_banner: !!(covered && covered.cookie_banner) };
+      covered_form: !!covered, cookie_banner: !!(covered && covered.cookie_banner), ...(diag ? { diag } : {}) };
   }
 
   if (op === 'press_continue') {
