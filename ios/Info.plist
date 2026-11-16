@@ -36,6 +36,8 @@
 		<key>NSAllowsArbitraryLoads</key>
 		<true/>
 	</dict>
+	<key>NSCameraUsageDescription</key>
+	<string>AuthBridge scans the code your new iPhone shows to move your logins to it.</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>AuthBridge uses Face ID to approve each login request on this iPhone.</string>
 	<key>NSLocalNetworkUsageDescription</key>

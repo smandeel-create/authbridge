@@ -53,7 +53,7 @@ Encoding: all binary values in JSON are standard base64 (with padding).
 - ChaCha20-Poly1305, 12-byte random nonce, AAD = utf8(aad).
 - JSON: `{"epk": b64(32 raw), "nonce": b64(12), "ct": b64(ciphertext || 16-byte tag)}`
 
-### Request signing (phone → Mac, all endpoints except /v1/pair)
+### Request signing (phone → Mac, all endpoints except /v1/pair and POST /v1/transfer/<id>/items)
 Phone has a Secure Enclave P-256 signing key. Headers:
 `X-AB-Device: <device_id>`, `X-AB-Ts: <unix ms>`, `X-AB-Nonce: <b64 16 random bytes>`,
 `X-AB-Sig: b64(DER ECDSA-SHA256 signature over utf8(METHOD + "\n" + PATH + "\n" + TS + "\n" + NONCE + "\n" + hex(sha256(body bytes))))`
@@ -91,6 +91,27 @@ and nonces seen in the last 120 s.
 - `GET /v1/records` → `{records: [{record_id, domain, stale, created_at}]}` (no usernames)
 - `DELETE /v1/records/<record_id>` → `{ok:true}`
 - `POST /v1/wipe` → deletes all records `{ok:true}`
+- `POST /v1/inventory` `{record_ids:[...]}` → `{ok:true}`. The record ids this phone holds a share for (ids only), sent
+  on launch and refresh. The daemon keeps it with the paired device (a re-pair clears it). Status then reports
+  `phone_missing`: stored domains whose record id is not in the list.
+- Approve with a re-saved record: for a normal (not `needs_enroll`) login request, `record_id` may also be another
+  record with the request's domain (the phone had no share for the old record and enrolled the login again first).
+
+### Moving shares to a new iPhone
+- `POST /v1/transfer` (signed, new phone) → `{transfer_id, token, expires_at}` (10 min, in memory only; token is 16
+  random bytes, base64url; the daemon keeps only its SHA-256). The new phone shows a QR code
+  `authbridge-transfer:` + JSON `{v:1, id, token, pub: b64(new phone X25519 pub), hosts:[Mac addresses]}`.
+- `POST /v1/transfer/<id>/items` (UNSIGNED: the old phone is no longer paired; authorised by the token, compared in
+  constant time) `{token, items:[{record_id, sealed}]}` where `sealed = seal(new_phone_pub, JSON{share: b64(P),
+  labels?}, aad = "transfer|" + record_id)` (labels: the old phone's non-secret username/email map, first item only)
+  → `{accepted, skipped}` (record ids not stored on the Mac are skipped). One post per transfer (second → 409
+  `already_sent`), bad token → 403, unknown/expired → 404. The old phone reads all shares after ONE Face ID check
+  and keeps them.
+- `GET /v1/transfer/<id>` (signed, new phone) → `{state:"waiting"}` or, once, `{state:"ready", items:[{record_id,
+  domain, sealed}]}` (then the transfer is deleted). The new phone opens each item with its X25519 key and stores the
+  share (userPresence, this device only).
+- The new phone's public key reaches the old phone by camera (QR), never via the Mac, so the Mac, which relays the
+  sealed shares, cannot substitute its own key and never holds both halves of a login.
 
 - `GET /v1/requests/<id>` (signed) → `{state: "pending"|"resolved"|"expired", resolved_by?: "email"}` for a code request
   (404 `unknown_request` if never seen / forgotten after 1 h). `resolved_by: "email"` means the Mac found the code in
@@ -113,7 +134,8 @@ Client sends `{id, op, ...}`, daemon replies `{id, ...}`.
 
 MCP ops:
 - `request_login {domain, tab_id, task, timeout_s?=300}` → `{status, detail?}` (long-running)
-- `status` → `{paired, domains:[...], extension_connected}`
+- `status` → `{paired, domains:[...], extension_connected, phone_missing?:[...]}` (`phone_missing` once the phone has
+  sent its inventory)
 
 Statuses: `signed_in`, `already_signed_in`, `failed`, `needs_more` (detail: `email_code_not_found`,
 `email_code_ambiguous`, `sms_or_app_code`, `passkey`, `captcha`, `unsupported_form`, `cookie_banner`, `overlay`, `no_login_form`, `unknown`), `out_of_date`,

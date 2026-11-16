@@ -1,6 +1,8 @@
 import SwiftUI
 import UIKit
 import UserNotifications
+import VisionKit
+import CoreImage.CIFilterBuiltins
 
 @MainActor
 final class AppModel: ObservableObject {
@@ -12,6 +14,8 @@ final class AppModel: ObservableObject {
     @Published var error: String?
     @Published var tab = 0
     @Published var path: [PendingRequest] = []
+    /// Record ids whose key share is on this phone.
+    @Published var localShares: Set<String> = []
     private var pushToken: String?
     private var sentPushToken: String?
 
@@ -83,11 +87,63 @@ final class AppModel: ObservableObject {
     func refreshPending() async {
         guard paired != nil else { return }
         do { pending = try await API.pending(); error = nil } catch { if !(error is CancellationError) { report(error) } }
+        updateLocalShares()
     }
 
     func refreshRecords() async {
         guard paired != nil else { return }
-        do { records = try await API.records(); error = nil } catch { if !(error is CancellationError) { report(error) } }
+        do { records = try await API.records(); error = nil } catch { if !(error is CancellationError) { report(error); return } }
+        updateLocalShares()
+        try? await API.inventory(recordIds: localShares.sorted())   // lets the Mac report logins this phone can't approve
+    }
+
+    private func updateLocalShares() {
+        localShares = Keys.existingShares(records.map(\.recordId) + pending.compactMap(\.recordId))
+    }
+
+    /// Stored logins whose key share isn't on this phone (e.g. after moving to a new iPhone): they need re-saving.
+    var missing: [RecordInfo] { records.filter { !localShares.contains($0.recordId) } }
+
+    func hasShare(_ recordId: String?) -> Bool { recordId.map { localShares.contains($0) } ?? false }
+
+    // MARK: moving logins between iPhones
+
+    /// New phone: store the shares the old iPhone sealed to this phone's key. Returns how many were saved.
+    func receiveTransfer(_ items: [API.TransferItem]) throws -> Int {
+        struct Payload: Decodable { let share: String; let labels: [String: String]? }
+        let priv = try Keys.agreePrivate()
+        var saved = 0
+        for it in items {
+            guard let plain = try? ABCrypto.open(recipientPriv: priv, sealed: it.sealed, aad: Data("transfer|\(it.recordId)".utf8)),
+                  let p = try? JSONDecoder().decode(Payload.self, from: plain),
+                  let share = Data(base64Encoded: p.share), share.count == 32 else { continue }
+            try Keys.storeShare(recordId: it.recordId, share: share)
+            saved += 1
+            // The old phone's username/email labels ride along with the first item; keep those for sites received.
+            if let l = p.labels {
+                let domains = Set(items.compactMap(\.domain))
+                for (k, v) in l where domains.contains(k) || domains.contains(k.replacingOccurrences(of: "email:", with: "")) { labels[k] = v }
+                Keys.labels = labels
+            }
+        }
+        updateLocalShares()
+        return saved
+    }
+
+    /// Old phone: after one Face ID check, seal every share on this phone to the new iPhone's key and hand them
+    /// to the Mac, which can only relay them. Returns how many the Mac accepted. Shares stay on this phone.
+    func sendTransfer(_ code: TransferCode) async throws -> Int {
+        guard let newPub = Data(base64Encoded: code.pub), newPub.count == 32 else { throw ABCrypto.CryptoError.badKey }
+        let shares = try await Task.detached { try Keys.readAllShares(reason: "Send your logins to the new iPhone") }.value
+        struct Payload: Encodable { let share: String; let labels: [String: String]? }
+        let allLabels = Keys.labels
+        var items: [API.TransferItem] = []
+        for (i, s) in shares.enumerated() {
+            let json = try JSONEncoder().encode(Payload(share: s.share.base64EncodedString(), labels: i == 0 ? allLabels : nil))
+            let sealed = try ABCrypto.seal(recipientPub: newPub, plaintext: json, aad: Data("transfer|\(s.recordId)".utf8))
+            items.append(API.TransferItem(recordId: s.recordId, domain: nil, sealed: sealed))
+        }
+        return try await API.sendTransfer(hosts: code.hosts, id: code.id, token: code.token, items: items)
     }
 
     private func approveWithShare(_ req: PendingRequest, recordId rid: String) async throws {
@@ -245,7 +301,8 @@ struct RootView: View {
                 }
             }
         }
-        .onChange(of: phase) { _, p in if p == .active { Task { await model.refreshPending(); await model.sendPushToken() } } }
+        .onChange(of: phase) { _, p in if p == .active { Task { await model.refreshPending(); await model.sendPushToken(); await model.refreshRecords() } } }
+        .task { await model.refreshRecords() }   // also at launch, so the Mac learns which logins this phone holds
         .onOpenURL { _ in
             model.tab = 0
             Task { await model.refreshPending() }
@@ -286,6 +343,7 @@ struct RequestsView: View {
     @EnvironmentObject var model: AppModel
     @State private var showEmails = false
     @State private var showHosts = false
+    @State private var showSend = false
 
     var body: some View {
         NavigationStack(path: $model.path) {
@@ -311,12 +369,14 @@ struct RequestsView: View {
                     Menu {
                         Button { showHosts = true } label: { Label("Mac addresses…", systemImage: "network") }
                         Button { showEmails = true } label: { Label("Your email addresses…", systemImage: "envelope") }
+                        Button { showSend = true } label: { Label("Send logins to new iPhone…", systemImage: "iphone.and.arrow.forward") }
                         Button("Unpair", role: .destructive) { model.unpair() }
                     } label: { Image(systemName: "ellipsis.circle") }
                 }
             }
             .sheet(isPresented: $showHosts) { MacAddressesView() }
             .sheet(isPresented: $showEmails) { MyEmailsView() }
+            .sheet(isPresented: $showSend) { TransferSendView() }
         }
         .task {
             // Runs while visible; cancelled automatically on disappear.
@@ -459,14 +519,18 @@ struct RequestDetail: View {
 
     var body: some View {
         if req.isCode { CodeRequestView(req: req) }
-        else if req.needsEnroll == true { enrollBody } else { normalBody }
+        else if req.needsEnroll == true || !model.hasShare(req.recordId) { enrollBody } else { normalBody }
     }
+
+    /// Saved on the Mac, but this phone has no key share for it (e.g. a new iPhone): enter the login once to re-save it.
+    private var resave: Bool { req.needsEnroll != true }
 
     private var enrollBody: some View {
         Form {
             Section {
                 Text(req.domain).font(.title2.bold())
-                Text("First login for this site").foregroundStyle(.secondary)
+                Text(resave ? "This iPhone doesn't have this login yet. Enter it once to re-save it (or move your logins from your old iPhone in Sites)."
+                            : "First login for this site").foregroundStyle(.secondary)
                 if !req.task.isEmpty { Text(req.task).font(.footnote).foregroundStyle(.secondary) }
             }
             Section("Login") {
@@ -641,11 +705,19 @@ struct SitesView: View {
     @EnvironmentObject var model: AppModel
     @State private var draft: SiteDraft?
     @State private var confirmWipe = false
+    @State private var showReceive = false
 
     var body: some View {
         NavigationStack {
             List {
                 if let e = model.error { Text(e).foregroundStyle(.red) }
+                if !model.missing.isEmpty {
+                    Section {
+                        Text("\(model.missing.count) of your saved logins aren't on this iPhone yet. Move them from your old iPhone, or tap a site to re-save it.")
+                            .font(.subheadline)
+                        Button { showReceive = true } label: { Label("Move from old iPhone", systemImage: "iphone.and.arrow.forward") }
+                    }
+                }
                 ForEach(model.records) { rec in
                     HStack {
                         VStack(alignment: .leading) {
@@ -653,7 +725,10 @@ struct SitesView: View {
                             if let u = model.labels[rec.domain] { Text(u).font(.subheadline).foregroundStyle(.secondary) }
                         }
                         Spacer()
-                        if rec.stale {
+                        if !model.hasShare(rec.recordId) {
+                            Text("Re-save").font(.caption.bold()).padding(.horizontal, 8).padding(.vertical, 3)
+                                .background(Color.red.opacity(0.2), in: Capsule())
+                        } else if rec.stale {
                             Text("Stale").font(.caption.bold()).padding(.horizontal, 8).padding(.vertical, 3)
                                 .background(Color.orange.opacity(0.25), in: Capsule())
                             Button("Refresh") {
@@ -663,7 +738,8 @@ struct SitesView: View {
                     }
                     // Tap to edit: saving re-enrolls and replaces the record for that domain.
                     .contentShape(Rectangle())
-                    .onTapGesture { draft = SiteDraft(domain: rec.domain, username: model.labels[rec.domain] ?? "", email: model.labels[AppModel.emailLabelKey(rec.domain)] ?? "", isEdit: true) }
+                    // No share on this phone: editing without the password is impossible, so tapping re-saves the login.
+                    .onTapGesture { draft = SiteDraft(domain: rec.domain, username: model.labels[rec.domain] ?? "", email: model.labels[AppModel.emailLabelKey(rec.domain)] ?? "", isEdit: model.hasShare(rec.recordId)) }
                     .swipeActions { Button("Delete", role: .destructive) { Task { await model.delete(rec) } } }
                     .swipeActions(edge: .leading) {
                         Button("Edit") { draft = SiteDraft(domain: rec.domain, username: model.labels[rec.domain] ?? "", email: model.labels[AppModel.emailLabelKey(rec.domain)] ?? "", isEdit: true) }.tint(.blue)
@@ -682,6 +758,7 @@ struct SitesView: View {
             .refreshable { await model.refreshRecords() }
             .task { await model.refreshRecords() }
             .sheet(item: $draft) { d in AddSiteSheet(draft: d) }
+            .sheet(isPresented: $showReceive, onDismiss: { Task { await model.refreshRecords() } }) { TransferReceiveView() }
             .confirmationDialog("Delete every stored login on the Mac and this phone?",
                                 isPresented: $confirmWipe, titleVisibility: .visible) {
                 Button("Wipe all", role: .destructive) { Task { await model.wipeAll() } }
@@ -746,6 +823,170 @@ struct AddSiteSheet: View {
                 }
             }
             .onDisappear { password = "" }
+        }
+    }
+}
+
+// MARK: - Moving logins to a new iPhone
+//
+// The new phone opens a transfer on the Mac and shows a QR code holding the transfer id, a one-time token, its own
+// X25519 public key and the Mac's addresses. The old phone scans it and, after one Face ID check, seals each share
+// to that key. The key comes from the QR code (camera, not the network), so the Mac, which relays the
+// sealed shares, can't swap in its own key and never holds both halves of a login.
+
+struct TransferCode: Codable, Equatable {
+    static let prefix = "authbridge-transfer:"
+    let v: Int
+    let id: String
+    let token: String
+    let pub: String      // b64 raw X25519 of the new phone
+    let hosts: [String]  // the Mac's addresses, so the old phone needn't be paired any more
+
+    var qrString: String { Self.prefix + ((try? String(data: JSONEncoder().encode(self), encoding: .utf8)) ?? "") }
+
+    static func parse(_ s: String) -> TransferCode? {
+        guard s.hasPrefix(prefix), let d = s.dropFirst(prefix.count).data(using: .utf8),
+              let c = try? JSONDecoder().decode(TransferCode.self, from: d), c.v == 1, !c.hosts.isEmpty else { return nil }
+        return c
+    }
+}
+
+/// New phone: shows the QR code and waits for the old phone's shares.
+struct TransferReceiveView: View {
+    @EnvironmentObject var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var code: TransferCode?
+    @State private var saved: Int?
+    @State private var message: String?
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 20) {
+                if let saved {
+                    Image(systemName: "checkmark.circle.fill").font(.system(size: 64)).foregroundStyle(.green)
+                    Text("Moved \(saved) login\(saved == 1 ? "" : "s") to this iPhone.").font(.title3).multilineTextAlignment(.center)
+                    if !model.missing.isEmpty {
+                        Text("\(model.missing.count) still need re-saving: tap them in Sites.").foregroundStyle(.secondary)
+                    }
+                } else if let code, let img = Self.qr(code.qrString) {
+                    Text("On your old iPhone, open AuthBridge → Requests → ⋯ → Send logins to new iPhone, and scan this code.")
+                        .multilineTextAlignment(.center)
+                    Image(uiImage: img).interpolation(.none).resizable().scaledToFit().frame(maxWidth: 280)
+                    ProgressView("Waiting for the old iPhone…")
+                } else if message == nil {
+                    ProgressView()
+                }
+                if let message { Text(message).foregroundStyle(.red).font(.footnote).multilineTextAlignment(.center) }
+            }
+            .padding()
+            .navigationTitle("Move from old iPhone")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+            .task { await run() }
+        }
+    }
+
+    private func run() async {
+        guard let mac = model.paired else { message = "Not paired with a Mac."; return }
+        do {
+            let t = try await API.startTransfer()
+            code = TransferCode(v: 1, id: t.transferId, token: t.token, pub: try Keys.agreePub().base64EncodedString(), hosts: mac.hosts)
+            while !Task.isCancelled {
+                try await Task.sleep(nanoseconds: 2_000_000_000)
+                let st = try await API.transferState(id: t.transferId)
+                if st.state == "ready" {
+                    saved = try model.receiveTransfer(st.items ?? [])
+                    await model.refreshRecords()
+                    return
+                }
+            }
+        } catch is CancellationError {
+        } catch APIError.http(404) { message = "The code expired. Close this and start again."
+        } catch { message = error.localizedDescription }
+    }
+
+    static func qr(_ s: String) -> UIImage? {
+        let f = CIFilter.qrCodeGenerator()
+        f.message = Data(s.utf8)
+        f.correctionLevel = "M"
+        guard let out = f.outputImage?.transformed(by: CGAffineTransform(scaleX: 10, y: 10)),
+              let cg = CIContext().createCGImage(out, from: out.extent) else { return nil }
+        return UIImage(cgImage: cg)
+    }
+}
+
+/// Old phone: scans the new phone's QR code, then sends every share after one Face ID check.
+struct TransferSendView: View {
+    @EnvironmentObject var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var code: TransferCode?
+    @State private var busy = false
+    @State private var sent: Int?
+    @State private var message: String?
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 20) {
+                if let sent {
+                    Image(systemName: "checkmark.circle.fill").font(.system(size: 64)).foregroundStyle(.green)
+                    Text("Sent \(sent) login\(sent == 1 ? "" : "s"). Check the new iPhone before you erase this one.")
+                        .multilineTextAlignment(.center)
+                } else if code != nil {
+                    Text("Send all your logins to the new iPhone?").font(.title3).multilineTextAlignment(.center)
+                    Text("They're sealed so only the new iPhone can open them. The Mac only passes them on.")
+                        .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    Button { send() } label: { Text(busy ? "Sending…" : "Send").frame(maxWidth: .infinity).padding(.vertical, 6) }
+                        .buttonStyle(.borderedProminent).controlSize(.large).disabled(busy)
+                } else if DataScannerViewController.isSupported && DataScannerViewController.isAvailable {
+                    Text("On the new iPhone: AuthBridge → Sites → Move from old iPhone. Scan the code it shows.")
+                        .multilineTextAlignment(.center)
+                    QRScanner { s in if code == nil, let c = TransferCode.parse(s) { code = c } }
+                        .frame(height: 320).clipShape(RoundedRectangle(cornerRadius: 12))
+                } else {
+                    Text("The camera isn't available. Allow camera access for AuthBridge in Settings.").foregroundStyle(.secondary)
+                }
+                if let message { Text(message).foregroundStyle(.red).font(.footnote).multilineTextAlignment(.center) }
+            }
+            .padding()
+            .navigationTitle("Send logins")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+        }
+    }
+
+    private func send() {
+        guard let code else { return }
+        busy = true; message = nil
+        Task {
+            do { sent = try await model.sendTransfer(code) }
+            catch KeysError.cancelled { }
+            catch APIError.http(403), APIError.http(404) { message = "That code has expired. Start again on the new iPhone."; self.code = nil }
+            catch APIError.http(409) { message = "Already sent for this code." }
+            catch { message = error.localizedDescription }
+            busy = false
+        }
+    }
+}
+
+/// Live camera QR scanner (VisionKit).
+struct QRScanner: UIViewControllerRepresentable {
+    let onCode: (String) -> Void
+
+    func makeUIViewController(context: Context) -> DataScannerViewController {
+        let vc = DataScannerViewController(recognizedDataTypes: [.barcode(symbologies: [.qr])], qualityLevel: .balanced,
+                                           isHighlightingEnabled: true)
+        vc.delegate = context.coordinator
+        try? vc.startScanning()
+        return vc
+    }
+    func updateUIViewController(_ vc: DataScannerViewController, context: Context) {}
+    func makeCoordinator() -> Coordinator { Coordinator(onCode: onCode) }
+
+    final class Coordinator: NSObject, DataScannerViewControllerDelegate {
+        let onCode: (String) -> Void
+        init(onCode: @escaping (String) -> Void) { self.onCode = onCode }
+        func dataScanner(_ s: DataScannerViewController, didAdd items: [RecognizedItem], allItems: [RecognizedItem]) {
+            for case .barcode(let b) in items { if let v = b.payloadStringValue { onCode(v) } }
         }
     }
 }

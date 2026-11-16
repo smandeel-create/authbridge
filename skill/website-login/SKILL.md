@@ -51,6 +51,8 @@ the password into the built-in pane instead.
 | `domain_mismatch` | the tab is not on that domain — do not retry on this page; recheck the URL |
 | `extension_unavailable`, `not_paired` | run `authbridge_status`, tell the user what is missing |
 
+If `authbridge_status` lists the site under `phone_missing`, its key share isn't on the user's current iPhone (e.g. after an upgrade). The login still works, but the phone will ask them to type that site's password once to re-save it, so say so in your one-line heads-up.
+
 ## Never
 
 - Never fill a password, username or verification code yourself, and never fetch an emailed code

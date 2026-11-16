@@ -27,6 +27,7 @@ targets:
         UILaunchScreen: {}
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         NSFaceIDUsageDescription: AuthBridge uses Face ID to approve each login request on this iPhone.
+        NSCameraUsageDescription: AuthBridge scans the code your new iPhone shows to move your logins to it.
         NSLocalNetworkUsageDescription: AuthBridge talks to your Mac on the local network or Tailscale to approve logins.
         CFBundleURLTypes:
           - CFBundleURLName: $(PRODUCT_BUNDLE_IDENTIFIER)

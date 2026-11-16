@@ -41,5 +41,6 @@ export class PairingFile {
   setMac(mac) { this.data.mac = mac; this.save(); }
   setDevice(d) { this.data.device = d; this.save(); }
   setPushToken(t) { if (this.data.device) { this.data.device.push_token = t; this.save(); } }
+  setInventory(ids) { if (this.data.device) { this.data.device.share_inventory = ids; this.data.device.inventory_at = Date.now(); this.save(); } }
   clearPushToken() { if (this.data.device?.push_token) { delete this.data.device.push_token; this.save(); } }
 }

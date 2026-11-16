@@ -194,6 +194,17 @@ What the design protects against, and what it doesn't:
 
 The full protocol is in [SPEC.md](SPEC.md).
 
+## Moving to a new iPhone
+
+The phone halves are device-only keychain items, so they don't come across in an iPhone backup or
+Quick Start. Before you erase the old phone, pair the new one, then on the new phone open
+**Sites → Move from old iPhone**. It shows a QR code. On the old phone, open
+**Requests → ⋯ → Send logins to new iPhone** and scan it. After one Face ID check, the old phone
+seals every share to the new phone's key (taken from the QR code, not the network) and the Mac
+passes them on without being able to open them. Any site whose share isn't on the phone is marked
+**Re-save** in Sites. A login request for such a site asks for the password once to re-save it.
+`authbridge status` lists them under "not on the phone".
+
 ## Away from home
 
 See [docs/REMOTE.md](docs/REMOTE.md) for setting up Tailscale, so you can approve logins from

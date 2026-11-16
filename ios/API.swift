@@ -244,4 +244,44 @@ enum API {
     }
 
     static func wipe() async throws { _ = try await signed("POST", "/v1/wipe") }
+
+    /// Tell the Mac which records this phone holds a share for (ids only).
+    static func inventory(recordIds: [String]) async throws {
+        struct B: Encodable { let recordIds: [String] }
+        _ = try await signed("POST", "/v1/inventory", body: try enc.encode(B(recordIds: recordIds)))
+    }
+
+    // MARK: moving shares from an old iPhone
+
+    struct TransferStart: Decodable { let transferId: String; let token: String; let expiresAt: Int64 }
+    struct TransferItem: Codable { let recordId: String; let domain: String?; let sealed: ABCrypto.Sealed }
+    struct TransferState: Decodable { let state: String; let items: [TransferItem]? }
+
+    /// New phone: open a transfer (shown as a QR code for the old phone to scan).
+    static func startTransfer() async throws -> TransferStart {
+        try dec.decode(TransferStart.self, from: try await signed("POST", "/v1/transfer"))
+    }
+
+    static func transferState(id: String) async throws -> TransferState {
+        try dec.decode(TransferState.self, from: try await signed("GET", "/v1/transfer/\(id)"))
+    }
+
+    /// Old phone (no longer paired): post shares sealed to the new phone, authorised by the QR code's one-time token.
+    /// Tries each of the Mac's known addresses. Returns how many the Mac accepted.
+    static func sendTransfer(hosts: [String], id: String, token: String, items: [TransferItem]) async throws -> Int {
+        struct B: Encodable { let token: String; let items: [TransferItem] }
+        struct R: Decodable { let accepted: Int }
+        let body = try enc.encode(B(token: token, items: items))
+        var lastError: Error = APIError.badURL
+        for h in ordered(hosts) {
+            do {
+                var req = URLRequest(url: try url(host: h, path: "/v1/transfer/\(id)/items"), timeoutInterval: 10)
+                req.httpMethod = "POST"; req.httpBody = body
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                return try dec.decode(R.self, from: try await run(req)).accepted
+            } catch let e as APIError { if case .transport = e { lastError = e; continue }; throw e
+            } catch { lastError = error }
+        }
+        throw lastError
+    }
 }

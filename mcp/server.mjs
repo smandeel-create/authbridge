@@ -59,12 +59,14 @@ export function buildServer(call = daemonCall) {
   });
 
   server.registerTool('authbridge_status', {
-    description: 'Report whether AuthBridge is paired with an iPhone, which domains have a stored login, and whether the Chrome extension is connected. Returns no credentials.',
+    description: 'Report whether AuthBridge is paired with an iPhone, which domains have a stored login, and whether the Chrome extension is connected. ' +
+      'phone_missing (when known) lists stored domains whose key share is not on the paired phone (e.g. after an iPhone upgrade): a login there makes the user re-type that password on the phone. Returns no credentials.',
     inputSchema: {},
   }, async () => {
     try {
       const r = await call({ op: 'status' }, { timeoutMs: 10000 });
-      return text({ paired: !!r.paired, domains: Array.isArray(r.domains) ? r.domains.map(String) : [], extension_connected: !!r.extension_connected });
+      return text({ paired: !!r.paired, domains: Array.isArray(r.domains) ? r.domains.map(String) : [], extension_connected: !!r.extension_connected,
+        ...(Array.isArray(r.phone_missing) ? { phone_missing: r.phone_missing.map(String) } : {}) });
     } catch {
       return text({ paired: false, domains: [], extension_connected: false, daemon: 'not_running' });
     }

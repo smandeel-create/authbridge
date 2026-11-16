@@ -31,6 +31,22 @@ enum ABCrypto {
                       ct: (box.ciphertext + box.tag).base64EncodedString())
     }
 
+    /// open(recipient_x25519_priv, sealed, aad): the inverse of seal (used for shares moved from another iPhone).
+    static func open(recipientPriv: Curve25519.KeyAgreement.PrivateKey, sealed: Sealed, aad: Data) throws -> Data {
+        guard let epkRaw = Data(base64Encoded: sealed.epk), let nonceRaw = Data(base64Encoded: sealed.nonce),
+              let ctt = Data(base64Encoded: sealed.ct), epkRaw.count == 32, nonceRaw.count == 12, ctt.count >= 16,
+              let epk = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: epkRaw) else { throw CryptoError.badKey }
+        let ss = try recipientPriv.sharedSecretFromKeyAgreement(with: epk)
+        let key = ss.hkdfDerivedSymmetricKey(
+            using: SHA256.self,
+            salt: epkRaw + recipientPriv.publicKey.rawRepresentation,
+            sharedInfo: Data("authbridge-seal-v1".utf8),
+            outputByteCount: 32)
+        let box = try ChaChaPoly.SealedBox(nonce: ChaChaPoly.Nonce(data: nonceRaw),
+                                           ciphertext: ctt.prefix(ctt.count - 16), tag: ctt.suffix(16))
+        return try ChaChaPoly.open(box, using: key, authenticating: aad)
+    }
+
     static func sha256Hex(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }

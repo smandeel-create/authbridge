@@ -115,6 +115,13 @@ enum Keys {
         return k.publicKey.rawRepresentation
     }
 
+    /// This phone's X25519 private key (opens shares sealed to it by another iPhone).
+    static func agreePrivate() throws -> Curve25519.KeyAgreement.PrivateKey {
+        _ = try agreePub()   // creates the key on first use
+        guard let d = plainGet(service: agreeService, account: "x25519") else { throw KeysError.notFound }
+        return try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: d)
+    }
+
     // MARK: paired Mac
     static var paired: PairedMac? {
         get {
@@ -170,6 +177,50 @@ enum Keys {
         if st == errSecItemNotFound { throw KeysError.notFound }
         if st == errSecUserCanceled || st == errSecAuthFailed { throw KeysError.cancelled }
         throw KeysError.keychain(st)
+    }
+
+    /// Which of these record ids this phone holds a share for, without a Face ID prompt: each item is looked up
+    /// with interaction disallowed, so an existing (protected) share answers errSecInteractionNotAllowed and a
+    /// missing one errSecItemNotFound. (A match-all query fails as a whole once any item needs authentication.)
+    static func existingShares(_ recordIds: [String]) -> Set<String> {
+        let ctx = LAContext()
+        ctx.interactionNotAllowed = true
+        return Set(recordIds.filter { rid in
+            let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                    kSecAttrService as String: shareService, kSecAttrAccount as String: rid,
+                                    kSecReturnAttributes as String: true, kSecMatchLimit as String: kSecMatchLimitOne,
+                                    kSecUseAuthenticationContext as String: ctx]
+            var out: AnyObject?
+            return SecItemCopyMatching(q as CFDictionary, &out) != errSecItemNotFound
+        })
+    }
+
+    /// Every share on this phone, after ONE Face ID / passcode check. Blocking: call off the main thread.
+    static func readAllShares(reason: String) throws -> [(recordId: String, share: Data)] {
+        let ctx = LAContext()
+        let sem = DispatchSemaphore(value: 0)
+        var ok = false
+        ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { success, _ in ok = success; sem.signal() }
+        sem.wait()
+        guard ok else { throw KeysError.cancelled }
+        // Authenticated now, so listing every share's record id no longer fails.
+        let list: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: shareService,
+                                   kSecReturnAttributes as String: true, kSecMatchLimit as String: kSecMatchLimitAll,
+                                   kSecUseAuthenticationContext as String: ctx]
+        var found: AnyObject?
+        let st = SecItemCopyMatching(list as CFDictionary, &found)
+        if st == errSecItemNotFound { return [] }
+        guard st == errSecSuccess, let attrs = found as? [[String: Any]] else { throw KeysError.keychain(st) }
+        var out: [(String, Data)] = []
+        for rid in attrs.compactMap({ $0[kSecAttrAccount as String] as? String }).sorted() {
+            let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                    kSecAttrService as String: shareService, kSecAttrAccount as String: rid,
+                                    kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne,
+                                    kSecUseAuthenticationContext as String: ctx]
+            var item: AnyObject?
+            if SecItemCopyMatching(q as CFDictionary, &item) == errSecSuccess, let d = item as? Data { out.append((rid, d)) }
+        }
+        return out
     }
 
     static func deleteShare(recordId: String) {

@@ -56,6 +56,7 @@ try {
   } else if (cmd === 'status') {
     const r = await rpc({ op: 'status' });
     console.log(`paired: ${r.paired}\nextension connected: ${r.extension_connected}\ndomains: ${r.domains.join(', ') || '(none)'}`);
+    if (Array.isArray(r.phone_missing)) console.log(`not on the phone (need re-saving): ${r.phone_missing.join(', ') || '(none)'}`);
   } else if (cmd === 'test-push') {
     const r = await rpc({ op: 'test_push' });
     console.log(r.ok ? 'ok' : (r.reason || 'failed'));

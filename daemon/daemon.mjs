@@ -470,6 +470,67 @@ export async function createDaemon(opts = {}) {
     return { ok: true };
   }
 
+  // ---- share transfer: old phone -> new phone (e.g. after an iPhone upgrade) ----
+  // The new phone (paired, signed) opens a transfer and shows its id, a one-time token and its own agreement key
+  // as a QR code. The old phone scans it, seals each share to the NEW phone's key and posts them here with the
+  // token (unsigned: the old phone is no longer paired). The Mac only relays sealed blobs it cannot open.
+  const transfers = new Map();
+  const TRANSFER_MS = 10 * 60 * 1000;
+  const sha256 = (b) => crypto.createHash('sha256').update(b).digest();
+  function startTransfer() {
+    for (const [k, t] of transfers) if (t.expires_at < Date.now()) transfers.delete(k);
+    const id = crypto.randomBytes(9).toString('base64url');
+    const token = crypto.randomBytes(16);
+    const expires_at = Date.now() + TRANSFER_MS;
+    transfers.set(id, { token_hash: sha256(token), expires_at, items: null });
+    log.info('transfer_started');
+    return { transfer_id: id, token: token.toString('base64url'), expires_at };
+  }
+  function receiveTransfer(id, body) {
+    const t = transfers.get(id);
+    if (!t || t.expires_at < Date.now()) throw new HttpErr(404, 'unknown_transfer');
+    const tok = Buffer.from(String(body?.token || ''), 'base64url');
+    if (tok.length !== 16 || !crypto.timingSafeEqual(sha256(tok), t.token_hash)) { log.warn('transfer_bad_token'); throw new HttpErr(403, 'bad_token'); }
+    if (t.items) throw new HttpErr(409, 'already_sent');
+    const raw = Array.isArray(body.items) ? body.items : null;
+    if (!raw || raw.length > 500) throw new HttpErr(400, 'bad_items');
+    const str = (v, n) => typeof v === 'string' && v.length > 0 && v.length <= n;
+    const items = [];
+    let skipped = 0;
+    for (const it of raw) {
+      const sd = it?.sealed;
+      if (!str(it?.record_id, 100) || !str(sd?.epk, 100) || !str(sd?.nonce, 100) || !str(sd?.ct, 4096)) throw new HttpErr(400, 'bad_items');
+      const rec = store.byId(it.record_id);
+      if (!rec) { skipped++; continue; } // a login deleted on the Mac since
+      items.push({ record_id: rec.record_id, domain: rec.domain, sealed: { epk: sd.epk, nonce: sd.nonce, ct: sd.ct } });
+    }
+    t.items = items;
+    log.info('transfer_received', { count: items.length, skipped });
+    return { accepted: items.length, skipped };
+  }
+  function fetchTransfer(id) {
+    const t = transfers.get(id);
+    if (!t || t.expires_at < Date.now()) throw new HttpErr(404, 'unknown_transfer');
+    if (!t.items) return { state: 'waiting' };
+    transfers.delete(id);
+    log.info('transfer_delivered', { count: t.items.length });
+    return { state: 'ready', items: t.items };
+  }
+  // Which records this phone holds a share for (record ids only), so the Mac can tell which logins need re-saving.
+  function setInventory(body) {
+    const ids = Array.isArray(body?.record_ids) ? body.record_ids.filter((x) => typeof x === 'string' && x.length <= 100).slice(0, 1000) : null;
+    if (!ids) throw new HttpErr(400, 'bad_inventory');
+    pairing.setInventory(ids);
+    log.info('inventory', { count: ids.length, known: ids.filter((id) => store.byId(id)).length });
+    return { ok: true };
+  }
+  function phoneMissing() {
+    const inv = pairing.device?.share_inventory;
+    if (!Array.isArray(inv)) return undefined;
+    const have = new Set(inv);
+    return store.list().filter((r) => !have.has(r.record_id)).map((r) => r.domain);
+  }
+
   function requestState(id) {
     const p = pending.get(id);
     if (p && !p.decided) return p.expires_at > Date.now() ? { state: 'pending' } : { state: 'expired' };
@@ -495,7 +556,11 @@ export async function createDaemon(opts = {}) {
       if (p.needs_enroll) {
         const r = typeof body.record_id === 'string' ? store.byId(body.record_id) : null;
         if (!r || r.domain !== p.domain) throw new HttpErr(400, 'record_mismatch');
-      } else if (body.record_id !== p.record_id) throw new HttpErr(400, 'record_mismatch');
+      } else if (body.record_id !== p.record_id) {
+        // The phone had no share for the old record and re-saved the login: accept the new record for this domain.
+        const r = typeof body.record_id === 'string' ? store.byId(body.record_id) : null;
+        if (!r || r.domain !== p.domain) throw new HttpErr(400, 'record_mismatch');
+      }
       let share;
       try { share = open(macPriv, macPub, body.sealed_share, p.id); } catch { throw new HttpErr(400, 'bad_sealed'); }
       if (share.length !== 32) { wipeBuf(share); throw new HttpErr(400, 'bad_share'); }
@@ -520,6 +585,8 @@ export async function createDaemon(opts = {}) {
     'POST /v1/enroll': (body) => enroll(body),
     'GET /v1/records': () => ({ records: store.list().map((r) => ({ record_id: r.record_id, domain: r.domain, stale: !!r.stale, created_at: r.created_at })) }),
     'POST /v1/wipe': () => { store.wipe(); log.info('wiped_by_phone'); return { ok: true }; },
+    'POST /v1/transfer': () => startTransfer(),
+    'POST /v1/inventory': (body) => setInventory(body),
   };
 
   function readBody(req, max = 262144) {
@@ -539,7 +606,10 @@ export async function createDaemon(opts = {}) {
       let body = {};
       if (raw.length) { try { body = JSON.parse(raw.toString('utf8')); } catch { throw new HttpErr(400, 'bad_json'); } }
       const key = `${req.method} ${url.pathname}`;
+      const mt = url.pathname.match(/^\/v1\/transfer\/([A-Za-z0-9_-]{1,40})$/);
+      const mti = url.pathname.match(/^\/v1\/transfer\/([A-Za-z0-9_-]{1,40})\/items$/);
       if (key === 'POST /v1/pair') out = pairDevice(body);
+      else if (req.method === 'POST' && mti) out = receiveTransfer(mti[1], body); // old phone: token, not signature
       else {
         const dev = pairing.device;
         if (!dev || req.headers['x-ab-device'] !== dev.device_id) throw new HttpErr(401, 'unauthorized');
@@ -549,6 +619,7 @@ export async function createDaemon(opts = {}) {
         const mq = url.pathname.match(/^\/v1\/requests\/([^/]+)$/);
         const mu = url.pathname.match(/^\/v1\/records\/([^/]+)\/update$/);
         if (req.method === 'GET' && mq) out = requestState(decodeURIComponent(mq[1]));
+        else if (req.method === 'GET' && mt) out = fetchTransfer(mt[1]);
         else if (req.method === 'POST' && mu) out = await updateRecord(decodeURIComponent(mu[1]), body);
         else if (req.method === 'DELETE' && m) {
           if (!store.remove(decodeURIComponent(m[1]))) throw new HttpErr(404, 'unknown_record');
@@ -609,7 +680,7 @@ export async function createDaemon(opts = {}) {
             return reply({ id, status: r.status, ...(r.detail ? { detail: String(r.detail).slice(0, 40) } : {}) });
           }
           case 'status':
-            return reply({ id, paired: !!pairing.device, domains: store.list().map((r) => r.domain), extension_connected: !!ext });
+            return reply({ id, paired: !!pairing.device, domains: store.list().map((r) => r.domain), extension_connected: !!ext, ...(phoneMissing() ? { phone_missing: phoneMissing() } : {}) });
           case 'reload_extension': {
             try { await sendCmd('reload_extension', {}); return reply({ id, ok: true }); }
             catch (e) { return reply({ id, ok: false, error: String(e.message).slice(0, 40) }); }
