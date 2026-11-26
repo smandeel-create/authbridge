@@ -539,6 +539,7 @@ struct RequestDetail: View {
                     .textContentType(.username).keyboardType(.emailAddress).textInputAutocapitalization(.never)
                 SecureField("Password", text: $password).textContentType(.password)
                 EmailField(email: $email)
+                Text("No password? Leave it empty for sites that only email you a code.").font(.footnote).foregroundStyle(.secondary)
             }
             if let e = model.error { Section { Text(e).foregroundStyle(.red).font(.footnote) } }
             Section {
@@ -550,7 +551,7 @@ struct RequestDetail: View {
                         busy = false
                         if ok { password = "" }
                     }
-                }.disabled(busy || username.isEmpty || password.isEmpty)
+                }.disabled(busy || username.isEmpty)
                 Button("I don't have a login here") {
                     busy = true
                     Task { await model.noCredential(req); password = ""; busy = false }
@@ -800,6 +801,8 @@ struct AddSiteSheet: View {
                 } footer: {
                     if draft.isEdit {
                         Text("Leave Password empty to keep the saved one (Face ID required to change details), or AutoFill a new password to replace it.")
+                    } else {
+                        Text("No password? Leave it empty for sites that only email you a code.")
                     }
                 }
                 if let e = model.error { Section { Text(e).foregroundStyle(.red) } }
@@ -819,7 +822,7 @@ struct AddSiteSheet: View {
                             busy = false
                             if ok { password = ""; dismiss() }
                         }
-                    }.disabled(busy || draft.domain.isEmpty || draft.username.isEmpty || (password.isEmpty && !draft.isEdit))
+                    }.disabled(busy || draft.domain.isEmpty || draft.username.isEmpty)
                 }
             }
             .onDisappear { password = "" }
